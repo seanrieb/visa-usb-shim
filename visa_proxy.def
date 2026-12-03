@@ -1,0 +1,12 @@
+LIBRARY visa64
+EXPORTS
+    viFindRsrc @129
+    viFindNext @130
+    viOpen @131
+    viClose @132
+    viGetAttribute @133
+    viSetAttribute @134
+    viOpenDefaultRM @141
+    viParseRsrc @146
+    viRead @256
+    viWrite @257
