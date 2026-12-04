@@ -6,6 +6,8 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdarg.h>
+#include <stdlib.h>
+#include <errno.h>
 
 typedef int32_t VS;
 typedef uint32_t U32;
@@ -18,6 +20,7 @@ static SRWLOCK lock = SRWLOCK_INIT;
 static LARGE_INTEGER freq;
 static DWORD read_ms = 150, write_ms = 0, logging = 1, enabled = 1;
 static wchar_t log_path[MAX_PATH];
+static DWORD clear_find_end = 1;
 static char resource_prefix[256] = "USB0::0x0483::0x7540::";
 typedef struct { U32 session, rm; BOOL used, wrote; LONGLONG last; } Entry;
 static Entry entries[128];
@@ -69,6 +72,7 @@ static void config(void) {
     enabled=GetPrivateProfileIntW(L"USB",L"Enabled",1,path);
     read_ms=GetPrivateProfileIntW(L"USB",L"MinimumWriteReadDelayMs",150,path);
     write_ms=GetPrivateProfileIntW(L"USB",L"MinimumWriteWriteDelayMs",0,path);
+    clear_find_end=GetPrivateProfileIntW(L"Legacy",L"ClearFindNextOnEnd",1,path);
     logging=GetPrivateProfileIntW(L"General",L"Logging",1,path);
     n=GetPrivateProfileStringW(L"USB",L"ResourcePrefix",L"USB0::0x0483::0x7540::",prefix,256,path);
     if (!n || n>=255 || !WideCharToMultiByte(CP_UTF8,0,prefix,-1,resource_prefix,256,NULL,NULL)
@@ -76,9 +80,36 @@ static void config(void) {
     if(read_ms>5000) read_ms=150;
     if(write_ms>5000) write_ms=0;
 }
+/* Parse numeric USB fields as decimal or explicit hexadecimal.
+   Preserve the configured board and any serial/interface suffix filter. */
+static BOOL usb_number(const char **cursor, U32 *value) {
+    const char *p=*cursor;
+    char *end;
+    unsigned long v;
+    int base=10;
+    if (*p<'0' || *p>'9') return FALSE;
+    if (p[0]=='0' && (p[1]=='x' || p[1]=='X')) base=16;
+    errno=0;
+    v=strtoul(p,&end,base);
+    if (errno==ERANGE || end==p || v>0xffffUL ||
+        end[0]!=':' || end[1]!=':') return FALSE;
+    *value=(U32)v;
+    *cursor=end+2;
+    return TRUE;
+}
 static BOOL target(const char *name) {
-    return enabled && name && !_strnicmp(name,"USB",3) &&
-      !_strnicmp(name,resource_prefix,strlen(resource_prefix));
+    const char *a,*b;
+    U32 av,ap,bv,bp;
+    if (!enabled || !name || _strnicmp(name,"USB",3)) return FALSE;
+    if (!_strnicmp(name,resource_prefix,strlen(resource_prefix))) return TRUE;
+    a=strstr(name,"::");
+    b=strstr(resource_prefix,"::");
+    if (!a || !b || a-name!=b-resource_prefix ||
+        _strnicmp(name,resource_prefix,(size_t)(a-name))) return FALSE;
+    a+=2; b+=2;
+    if (!usb_number(&a,&av) || !usb_number(&a,&ap) ||
+        !usb_number(&b,&bv) || !usb_number(&b,&bp)) return FALSE;
+    return av==bv && ap==bp && !_strnicmp(a,b,strlen(b));
 }
 /* Unconditional startup diagnostics, independent of session logging. */
 static void startup_log(const wchar_t *message, const wchar_t *detail, DWORD code) {
@@ -199,7 +230,19 @@ VS WINAPI viFindRsrc(U32 rm,const char *expr,U32 *list,U32 *count,char *desc) {
     if (st>=0 && count) startup_log(L"viFindRsrc resource count",NULL,*count);
     return st;
 }
-WRAP(viFindNext,(U32 list,char *desc),(list,desc))
+VS WINAPI viFindNext(U32 list,char *desc) {
+    typedef VS (WINAPI *Fn)(U32,char *);
+    Fn f=(Fn)resolve("viFindNext"); VS st;
+    if (!f) return ERR;
+    st=f(list,desc);
+#ifndef _WIN64
+    if (clear_find_end && desc && st==(VS)0xBFFF0011u) {
+        desc[0]='\0';
+        log_event("findnext-end-cleared",list,0,st,0);
+    }
+#endif
+    return st;
+}
 WRAP(viGetAttribute,(U32 session,U32 attr,void *value),(session,attr,value))
 WRAP(viSetAttribute,(U32 session,U32 attr,AS value),(session,attr,value))
 WRAP(viParseRsrc,(U32 rm,const char *name,U16 *type,U16 *number),(rm,name,type,number))
