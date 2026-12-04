@@ -25,9 +25,9 @@ static SOCKET sock=INVALID_SOCKET;
 static BOOL wsa_ready=FALSE, rm_open=FALSE, find_open=FALSE;
 static char resources[64][256];
 static U32 nresources, cursor;
-typedef struct { U32 id,timeout,delay; ULONGLONG last; BOOL wrote; } Session;
+typedef struct { U32 id,timeout,delay,write_delay,read_write_delay; ULONGLONG last,last_read; BOOL wrote,read_done; } Session;
 static Session sessions[128];
-static DWORD boot_delay=25, app_delay=0;
+static DWORD boot_delay=150, app_delay=0, boot_write_delay=250, boot_read_write_delay=250;
 static Session *lookup(U32 id) {
     unsigned i; for(i=0;i<128;i++) if(id && sessions[i].id==id) return &sessions[i]; return NULL;
 }
@@ -37,7 +37,7 @@ static void disconnect(void) {
     ZeroMemory(sessions,sizeof(sessions));
 }
 static BOOL connect_server(void) {
-    WSADATA wd; struct sockaddr_in addr; char host[256]; DWORD port,timeout=20000;
+    WSADATA wd; struct sockaddr_in addr; char host[256]; DWORD port,timeout=60000;
     HMODULE self=NULL; char path[MAX_PATH],*slash; DWORD n;
     if(sock!=INVALID_SOCKET) return TRUE;
     if(!wsa_ready) { if(WSAStartup(MAKEWORD(2,2),&wd)) return FALSE; wsa_ready=TRUE; }
@@ -52,7 +52,10 @@ static BOOL connect_server(void) {
     port=GetPrivateProfileIntA("Remote","Port",5026,path);
     boot_delay=GetPrivateProfileIntA("USB","BootloaderReadDelayMs",25,path);
     app_delay=GetPrivateProfileIntA("USB","ApplicationReadDelayMs",0,path);
-    if(port>65535 || !port || boot_delay>5000 || app_delay>5000) return FALSE;
+    boot_write_delay=GetPrivateProfileIntA("USB","BootloaderWriteDelayMs",250,path);
+    boot_read_write_delay=GetPrivateProfileIntA("USB","BootloaderReadWriteDelayMs",250,path);
+    if(port>65535 || !port || boot_delay>5000 || app_delay>5000 ||
+        boot_write_delay>5000 || boot_read_write_delay>5000) return FALSE;
     ZeroMemory(&addr,sizeof(addr)); addr.sin_family=AF_INET; addr.sin_port=htons((u_short)port);
     if(InetPtonA(AF_INET,host,&addr.sin_addr)!=1) return FALSE;
     sock=socket(AF_INET,SOCK_STREAM,IPPROTO_TCP);
@@ -86,6 +89,18 @@ static const char *field(const char *s,const char *key) {
 }
 static VS status(const char *s) {const char *p=field(s,"status");return p?(VS)strtol(p,NULL,10):ERR;}
 static U32 number(const char *s,const char *key) {const char *p=field(s,key);return p?(U32)strtoul(p,NULL,10):0;}
+static void transfer_log(const char *op,U32 session,U32 count,U32 actual,VS st) {
+    FILE *f=NULL;
+    if(fopen_s(&f,"visa_remote_transfers.log","a")||!f)return;
+    fprintf(f,"%llu tid=%lu %s session=%lu requested=%lu actual=%lu status=0x%08lX\n",
+        (unsigned long long)GetTickCount64(),GetCurrentThreadId(),op,
+        (unsigned long)session,(unsigned long)count,(unsigned long)actual,(unsigned long)(U32)st);
+    fclose(f);
+}
+static void wait_since(ULONGLONG last,DWORD delay) {
+    ULONGLONG elapsed=GetTickCount64()-last;
+    if(elapsed<delay) Sleep((DWORD)(delay-elapsed));
+}
 static VS simple(const char *op,U32 session) {
     char q[128],*r;VS st;
     sprintf_s(q,sizeof(q),"{\"op\":\"%s\",\"session\":%lu}\n",op,(unsigned long)session);
@@ -136,8 +151,13 @@ VS WINAPI viOpen(U32 rm,const char *name,U32 mode,U32 timeout,U32 *session) {
     sprintf_s(q,sizeof(q),"{\"op\":\"open\",\"resource\":\"%s\"}\n",name);
     r=rpc(q);st=status(r);
     if(st>=0){U32 id=number(r,"session");if(!id)st=ERR;else{
-        sessions[i].id=id;sessions[i].timeout=5000;sessions[i].wrote=FALSE;
-        sessions[i].delay=(strstr(name,"1155::30016")||strstr(name,"0x0483::0x7540"))?boot_delay:app_delay;
+        BOOL boot=(strstr(name,"1155::30016")!=NULL || strstr(name,"0x0483::0x7540")!=NULL);
+        ZeroMemory(&sessions[i],sizeof(sessions[i]));
+        sessions[i].id=id;sessions[i].timeout=number(r,"timeout");
+        if(!sessions[i].timeout)sessions[i].timeout=5000;
+        sessions[i].delay=boot?boot_delay:app_delay;
+        sessions[i].write_delay=boot?boot_write_delay:0;
+        sessions[i].read_write_delay=boot?boot_read_write_delay:0;
         *session=id;}}
     free(r);
 done:ReleaseSRWLockExclusive(&lock);return st;
@@ -160,10 +180,14 @@ VS WINAPI viWrite(U32 session,const unsigned char *buf,U32 count,U32 *actual) {
     AcquireSRWLockExclusive(&lock);
     s=lookup(session);
     if(!s)st=INV;else{
+        if(s->wrote)wait_since(s->last,s->write_delay);
+        if(s->read_done)wait_since(s->last_read,s->read_write_delay);
         r=rpc(q);st=status(r);
-        if(st>=0){if(actual)*actual=number(r,"actual");s->last=GetTickCount64();s->wrote=TRUE;}
+        if(st>=0 && actual)*actual=number(r,"actual");
+        if(sock!=INVALID_SOCKET){s->last=GetTickCount64();s->wrote=TRUE;}
         free(r);
     }
+    transfer_log("write",session,count,actual?*actual:0,st);
     ReleaseSRWLockExclusive(&lock);
 done:free(b);free(q);return st;
 }
@@ -182,8 +206,10 @@ VS WINAPI viRead(U32 session,unsigned char *buf,U32 count,U32 *actual) {
         else if(n!=number(r,"actual"))st=ERR;
         else if(actual)*actual=n;
     }
+    if(sock!=INVALID_SOCKET){s->last_read=GetTickCount64();s->read_done=TRUE;}
     free(r);
-done:ReleaseSRWLockExclusive(&lock);return st;
+done:transfer_log("read",session,count,actual?*actual:0,st);
+    ReleaseSRWLockExclusive(&lock);return st;
 }
 VS WINAPI viClear(U32 session) {
     VS st;AcquireSRWLockExclusive(&lock);st=lookup(session)?simple("clear",session):INV;ReleaseSRWLockExclusive(&lock);return st;
