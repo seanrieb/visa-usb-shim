@@ -14,6 +14,9 @@ typedef uintptr_t AS;
 #define ERR ((VS)0xBFFF0000u)
 static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
 static HMODULE real;
+#ifndef _WIN64
+static HMODULE vendor;
+#endif
 static SRWLOCK lock = SRWLOCK_INIT;
 static LARGE_INTEGER freq;
 static DWORD read_ms = 150, write_ms = 0, logging = 1, enabled = 1;
@@ -122,6 +125,24 @@ static BOOL CALLBACK init(PINIT_ONCE o, PVOID p, PVOID *c) {
     real=LoadLibraryExW(path,NULL,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
     if (!real) { DWORD err=GetLastError(); startup_log(L"LoadLibraryExW failed",path,err); return FALSE; }
     startup_log(L"LoadLibraryExW succeeded",path,0);
+    {
+        wchar_t loaded[MAX_PATH];
+        if (GetModuleFileNameW(real,loaded,MAX_PATH))
+            startup_log(L"actual router module",loaded,0);
+    }
+#ifndef _WIN64
+    n=GetSystemWow64DirectoryW(path,MAX_PATH);
+    if (n && n<MAX_PATH-16) {
+        wcscat_s(path,MAX_PATH,L"\\ktvisa32.dll");
+        vendor=LoadLibraryExW(path,NULL,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+        if (!vendor) { DWORD err=GetLastError(); startup_log(L"vendor load failed",path,err); }
+        else {
+            wchar_t loaded[MAX_PATH];
+            if (GetModuleFileNameW(vendor,loaded,MAX_PATH))
+                startup_log(L"actual vendor module",loaded,0);
+        }
+    }
+#endif
     config();
     OutputDebugStringW(L"VISA proxy: loaded system VISA router\n");
     return TRUE;
@@ -134,6 +155,30 @@ static FARPROC resolve(const char *name) {
         wchar_t wide[128];
         if (!MultiByteToWideChar(CP_ACP,0,name,-1,wide,128)) wide[0]=0;
         startup_log(proc ? L"resolved" : L"GetProcAddress failed",wide,err);
+#ifndef _WIN64
+        if (!proc) {
+            static const struct { const char *name; WORD ordinal; } ords[] = {
+                {"viFindRsrc",129},{"viFindNext",130},{"viOpen",131},{"viClose",132},
+                {"viGetAttribute",133},{"viSetAttribute",134},{"viOpenDefaultRM",141},
+                {"viParseRsrc",146},{"viRead",256},{"viWrite",257},{"viClear",260},
+                {"viVPrintf",270},{"viVScanf",272}
+            };
+            unsigned i;
+            for (i=0;i<sizeof(ords)/sizeof(ords[0]);i++) {
+                if (!strcmp(name,ords[i].name)) {
+                    proc=GetProcAddress(real,MAKEINTRESOURCEA(ords[i].ordinal));
+                    err=proc ? 0 : GetLastError();
+                    startup_log(proc ? L"router ordinal resolved" : L"router ordinal failed",wide,err);
+                    break;
+                }
+            }
+            if (vendor) {
+                FARPROC probe=GetProcAddress(vendor,name);
+                err=probe ? 0 : GetLastError();
+                startup_log(probe ? L"vendor name resolved" : L"vendor name failed",wide,err);
+            }
+        }
+#endif
         return proc;
     }
 }
