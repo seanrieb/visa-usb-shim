@@ -19,10 +19,12 @@ static HMODULE real;
 static SRWLOCK lock = SRWLOCK_INIT;
 static LARGE_INTEGER freq;
 static DWORD read_ms = 150, write_ms = 0, logging = 1, enabled = 1;
-static wchar_t log_path[MAX_PATH];
+static wchar_t log_path[MAX_PATH], capture_path[MAX_PATH];
+static DWORD capture_enabled=0, read_ms2=150;
+static char resource_prefix2[256]="USB0::0xF4EC::0x1430::";
 static DWORD clear_find_end = 1;
 static char resource_prefix[256] = "USB0::0x0483::0x7540::";
-typedef struct { U32 session, rm; BOOL used, wrote; LONGLONG last; } Entry;
+typedef struct { U32 session, rm; BOOL used, wrote; DWORD delay; LONGLONG last; } Entry;
 static Entry entries[128];
 
 static Entry *lookup(U32 session) {
@@ -38,6 +40,32 @@ static void log_event(const char *op,U32 session,U32 count,VS status,double wait
         (unsigned long long)GetTickCount64(),(unsigned long)GetCurrentThreadId(),op,
         (unsigned long)session,(unsigned long)count,(unsigned long)(U32)status,wait);
     fclose(f);
+}
+/* Lossless raw VISA capture; formatted calls record format only.
+   One append-only file per process. Never publish captured firmware or serials. */
+static void capture_event(const char *op,U32 session,U32 requested,VS status,
+                          const U32 *actual,const unsigned char *data,U32 length,
+                          const char *detail,LONGLONG start) {
+    FILE *f=NULL; LARGE_INTEGER end; U32 i;
+    if(!capture_enabled || !capture_path[0]) return;
+    QueryPerformanceCounter(&end);
+    if(_wfopen_s(&f,capture_path,L"a") || !f) return;
+    fprintf(f,"qpc=%lld end=%lld freq=%lld pid=%lu tid=%lu op=%s session=%lu requested=%lu status=%08lX actual=",
+        (long long)start,(long long)end.QuadPart,(long long)freq.QuadPart,
+        GetCurrentProcessId(),GetCurrentThreadId(),op,(unsigned long)session,
+        (unsigned long)requested,(unsigned long)(U32)status);
+    if(actual && status>=0) fprintf(f,"%lu",(unsigned long)*actual);
+    else fputs("unknown",f);
+    fputs(" detail_hex=",f);
+    if(detail) for(;*detail;detail++) fprintf(f,"%02x",(unsigned char)*detail);
+    fputs(" data_hex=",f);
+    if(data) for(i=0;i<length;i++) fprintf(f,"%02x",data[i]);
+    fputc('\n',f);
+    if(ferror(f)) OutputDebugStringA("VISA capture write failed\n");
+    if(fclose(f)) OutputDebugStringA("VISA capture close failed\n");
+}
+static LONGLONG capture_now(void) {
+    LARGE_INTEGER v={0}; QueryPerformanceCounter(&v); return v.QuadPart;
 }
 static double pace(Entry *e,DWORD ms) {
     LARGE_INTEGER start, now;
@@ -68,7 +96,15 @@ static void config(void) {
     if (wcslen(path)+20>=MAX_PATH) return;
     wcscpy_s(log_path,MAX_PATH,path);
     wcscat_s(log_path,MAX_PATH,L"visa_proxy.log");
+    if(swprintf_s(capture_path,MAX_PATH,L"%lsvisa_capture_%lu.log",path,GetCurrentProcessId())<0)
+        capture_path[0]=0;
     wcscat_s(path,MAX_PATH,L"visa_proxy.ini");
+    capture_enabled=GetPrivateProfileIntW(L"Capture",L"Enabled",0,path);
+    read_ms2=GetPrivateProfileIntW(L"USB",L"MinimumWriteReadDelayMs2",150,path);
+    if(read_ms2>5000) read_ms2=150;
+    n=GetPrivateProfileStringW(L"USB",L"ResourcePrefix2",L"USB0::0xF4EC::0x1430::",prefix,256,path);
+    if(!n || n>=255 || !WideCharToMultiByte(CP_UTF8,0,prefix,-1,resource_prefix2,256,NULL,NULL))
+        resource_prefix2[0]=0;
     enabled=GetPrivateProfileIntW(L"USB",L"Enabled",1,path);
     read_ms=GetPrivateProfileIntW(L"USB",L"MinimumWriteReadDelayMs",150,path);
     write_ms=GetPrivateProfileIntW(L"USB",L"MinimumWriteWriteDelayMs",0,path);
@@ -97,20 +133,21 @@ static BOOL usb_number(const char **cursor, U32 *value) {
     *cursor=end+2;
     return TRUE;
 }
-static BOOL target(const char *name) {
+static BOOL match_prefix(const char *name,const char *prefix) {
     const char *a,*b;
     U32 av,ap,bv,bp;
-    if (!enabled || !name || _strnicmp(name,"USB",3)) return FALSE;
-    if (!_strnicmp(name,resource_prefix,strlen(resource_prefix))) return TRUE;
+    if (!enabled || !prefix[0] || !name || _strnicmp(name,"USB",3)) return FALSE;
+    if (!_strnicmp(name,prefix,strlen(prefix))) return TRUE;
     a=strstr(name,"::");
-    b=strstr(resource_prefix,"::");
-    if (!a || !b || a-name!=b-resource_prefix ||
-        _strnicmp(name,resource_prefix,(size_t)(a-name))) return FALSE;
+    b=strstr(prefix,"::");
+    if (!a || !b || a-name!=b-prefix ||
+        _strnicmp(name,prefix,(size_t)(a-name))) return FALSE;
     a+=2; b+=2;
     if (!usb_number(&a,&av) || !usb_number(&a,&ap) ||
         !usb_number(&b,&bv) || !usb_number(&b,&bp)) return FALSE;
     return av==bv && ap==bp && !_strnicmp(a,b,strlen(b));
 }
+static BOOL target(const char *name) { return match_prefix(name,resource_prefix) || match_prefix(name,resource_prefix2); }
 /* Unconditional startup diagnostics, independent of session logging. */
 static void startup_log(const wchar_t *message, const wchar_t *detail, DWORD code) {
     HMODULE self=NULL;
@@ -251,9 +288,10 @@ VS WINAPI viOpen(U32 rm,const char *name,U32 mode,U32 timeout,U32 *session) {
     typedef VS (WINAPI *Fn)(U32,const char *,U32,U32,U32 *);
     typedef VS (WINAPI *CloseFn)(U32);
     Fn f=(Fn)resolve("viOpen");
-    VS st; unsigned i;
+    VS st; unsigned i; LONGLONG start;
     if(!f) return ERR;
     AcquireSRWLockExclusive(&lock);
+    start=capture_now();
     st=f(rm,name,mode,timeout,session);
     if(st>=0 && session && target(name)) {
         for(i=0;i<128;i++) if(!entries[i].used) break;
@@ -264,18 +302,22 @@ VS WINAPI viOpen(U32 rm,const char *name,U32 mode,U32 timeout,U32 *session) {
         } else {
             ZeroMemory(&entries[i],sizeof(entries[i]));
             entries[i].used=TRUE; entries[i].session=*session; entries[i].rm=rm;
-            log_event("open",*session,read_ms,st,0);
+            entries[i].delay=match_prefix(name,resource_prefix)?read_ms:read_ms2;
+            log_event("open",*session,entries[i].delay,st,0);
         }
     }
+    capture_event("open",st>=0 && session?*session:0,rm,st,NULL,NULL,0,name,start);
     ReleaseSRWLockExclusive(&lock);
     return st;
 }
 VS WINAPI viClose(U32 session) {
     typedef VS (WINAPI *Fn)(U32);
-    Fn f=(Fn)resolve("viClose"); VS st; unsigned i;
+    Fn f=(Fn)resolve("viClose"); VS st; unsigned i; LONGLONG start;
     if(!f) return ERR;
     AcquireSRWLockExclusive(&lock);
+    start=capture_now();
     st=f(session);
+    capture_event("close",session,0,st,NULL,NULL,0,NULL,start);
     if(st>=0) for(i=0;i<128;i++) if(entries[i].used &&
         (entries[i].session==session || entries[i].rm==session)) {
         log_event("close",entries[i].session,0,st,0);
@@ -286,28 +328,32 @@ VS WINAPI viClose(U32 session) {
 }
 VS WINAPI viRead(U32 session,unsigned char *buf,U32 count,U32 *actual) {
     typedef VS (WINAPI *Fn)(U32,unsigned char *,U32,U32 *);
-    Fn f=(Fn)resolve("viRead"); Entry *e; VS st; double wait;
+    Fn f=(Fn)resolve("viRead"); Entry *e; VS st; double wait; LONGLONG start;
     if(!f) return ERR;
     AcquireSRWLockExclusive(&lock);
     e=lookup(session);
-    if(!e) { ReleaseSRWLockExclusive(&lock); return f(session,buf,count,actual); }
-    wait=pace(e,read_ms);
+    if(!e && !capture_enabled) { ReleaseSRWLockExclusive(&lock); return f(session,buf,count,actual); }
+    wait=pace(e,e?e->delay:0);
+    start=capture_now();
     st=f(session,buf,count,actual);
     log_event("read",session,st>=0 && actual ? *actual : 0,st,wait);
+    capture_event("read",session,count,st,actual,buf,st>=0 && actual && *actual<=count ? *actual : 0,NULL,start);
     ReleaseSRWLockExclusive(&lock);
     return st;
 }
 VS WINAPI viWrite(U32 session,const unsigned char *buf,U32 count,U32 *actual) {
     typedef VS (WINAPI *Fn)(U32,const unsigned char *,U32,U32 *);
-    Fn f=(Fn)resolve("viWrite"); Entry *e; VS st; double wait; LARGE_INTEGER now;
+    Fn f=(Fn)resolve("viWrite"); Entry *e; VS st; double wait; LONGLONG start; LARGE_INTEGER now;
     if(!f) return ERR;
     AcquireSRWLockExclusive(&lock);
     e=lookup(session);
-    if(!e) { ReleaseSRWLockExclusive(&lock); return f(session,buf,count,actual); }
+    if(!e && !capture_enabled) { ReleaseSRWLockExclusive(&lock); return f(session,buf,count,actual); }
     wait=pace(e,write_ms);
+    start=capture_now();
     st=f(session,buf,count,actual);
-    if(st>=0 && QueryPerformanceCounter(&now)) { e->last=now.QuadPart; e->wrote=TRUE; }
+    if(e && st>=0 && QueryPerformanceCounter(&now)) { e->last=now.QuadPart; e->wrote=TRUE; }
     log_event("write",session,st>=0 && actual ? *actual : 0,st,wait);
+    capture_event("write",session,count,st,actual,buf,count,NULL,start);
     ReleaseSRWLockExclusive(&lock);
     return st;
 }
@@ -319,29 +365,33 @@ WRAP(viClear,(U32 session),(session))
 VS WINAPI viVPrintf(U32 session,const char *format,va_list args) {
     typedef VS (WINAPI *Fn)(U32,const char *,va_list);
     Fn f=(Fn)resolve("viVPrintf");
-    Entry *e; VS st; double wait; LARGE_INTEGER now;
+    Entry *e; VS st; double wait; LONGLONG start; LARGE_INTEGER now;
     if(!f) return ERR;
     AcquireSRWLockExclusive(&lock);
     e=lookup(session);
-    if(!e) { ReleaseSRWLockExclusive(&lock); return f(session,format,args); }
+    if(!e && !capture_enabled) { ReleaseSRWLockExclusive(&lock); return f(session,format,args); }
     wait=pace(e,write_ms);
+    start=capture_now();
     st=f(session,format,args);
-    if(st>=0 && QueryPerformanceCounter(&now)) { e->last=now.QuadPart; e->wrote=TRUE; }
+    if(e && st>=0 && QueryPerformanceCounter(&now)) { e->last=now.QuadPart; e->wrote=TRUE; }
     log_event("vprintf",session,0,st,wait);
+    capture_event("vprintf",session,0,st,NULL,NULL,0,format,start);
     ReleaseSRWLockExclusive(&lock);
     return st;
 }
 VS WINAPI viVScanf(U32 session,const char *format,va_list args) {
     typedef VS (WINAPI *Fn)(U32,const char *,va_list);
     Fn f=(Fn)resolve("viVScanf");
-    Entry *e; VS st; double wait;
+    Entry *e; VS st; double wait; LONGLONG start;
     if(!f) return ERR;
     AcquireSRWLockExclusive(&lock);
     e=lookup(session);
-    if(!e) { ReleaseSRWLockExclusive(&lock); return f(session,format,args); }
-    wait=pace(e,read_ms);
+    if(!e && !capture_enabled) { ReleaseSRWLockExclusive(&lock); return f(session,format,args); }
+    wait=pace(e,e?e->delay:0);
+    start=capture_now();
     st=f(session,format,args);
     log_event("vscanf",session,0,st,wait);
+    capture_event("vscanf",session,0,st,NULL,NULL,0,format,start);
     ReleaseSRWLockExclusive(&lock);
     return st;
 }
