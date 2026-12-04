@@ -1,0 +1,17 @@
+LIBRARY visa32
+EXPORTS
+    viFindRsrc=_viFindRsrc@20 @129
+    viFindNext=_viFindNext@8 @130
+    viOpen=_viOpen@20 @131
+    viClose=_viClose@4 @132
+    viGetAttribute=_viGetAttribute@12 @133
+    viSetAttribute=_viSetAttribute@12 @134
+    viOpenDefaultRM=_viOpenDefaultRM@4 @141
+    viParseRsrc=_viParseRsrc@16 @146
+    viRead=_viRead@16 @256
+    viWrite=_viWrite@16 @257
+    viClear=_viClear@4 @260
+    viPrintf=_viPrintf @269
+    viVPrintf=_viVPrintf@12 @270
+    viScanf=_viScanf @271
+    viVScanf=_viVScanf@12 @272

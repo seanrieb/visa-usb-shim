@@ -5,6 +5,7 @@
 #include <wchar.h>
 #include <stdio.h>
 #include <string.h>
+#include <stdarg.h>
 
 typedef int32_t VS;
 typedef uint32_t U32;
@@ -82,13 +83,21 @@ static BOOL target(const char *name) {
 static BOOL CALLBACK init(PINIT_ONCE o, PVOID p, PVOID *c) {
     wchar_t path[MAX_PATH]; UINT n;
     (void)o; (void)p; (void)c;
+    #ifdef _WIN64
     n=GetSystemDirectoryW(path, MAX_PATH);
+#else
+    n=GetSystemWow64DirectoryW(path, MAX_PATH);
+#endif
     if (!n || n >= MAX_PATH-12) return FALSE;
+    #ifdef _WIN64
     wcscat_s(path, MAX_PATH, L"\\visa64.dll");
+#else
+    wcscat_s(path, MAX_PATH, L"\\visa32.dll");
+#endif
     real=LoadLibraryExW(path,NULL,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
     if (!real) return FALSE;
     config();
-    OutputDebugStringW(L"VISA proxy: loaded system visa64.dll\n");
+    OutputDebugStringW(L"VISA proxy: loaded system VISA router\n");
     return TRUE;
 }
 static FARPROC resolve(const char *name) {
@@ -167,5 +176,53 @@ VS WINAPI viWrite(U32 session,const unsigned char *buf,U32 count,U32 *actual) {
     if(st>=0 && QueryPerformanceCounter(&now)) { e->last=now.QuadPart; e->wrote=TRUE; }
     log_event("write",session,st>=0 && actual ? *actual : 0,st,wait);
     ReleaseSRWLockExclusive(&lock);
+    return st;
+}
+
+WRAP(viClear,(U32 session),(session))
+
+// VISA variadic entry points use cdecl on x86; the fixed va_list
+// entry points use the regular VISA stdcall convention.
+VS WINAPI viVPrintf(U32 session,const char *format,va_list args) {
+    typedef VS (WINAPI *Fn)(U32,const char *,va_list);
+    Fn f=(Fn)resolve("viVPrintf");
+    Entry *e; VS st; double wait; LARGE_INTEGER now;
+    if(!f) return ERR;
+    AcquireSRWLockExclusive(&lock);
+    e=lookup(session);
+    if(!e) { ReleaseSRWLockExclusive(&lock); return f(session,format,args); }
+    wait=pace(e,write_ms);
+    st=f(session,format,args);
+    if(st>=0 && QueryPerformanceCounter(&now)) { e->last=now.QuadPart; e->wrote=TRUE; }
+    log_event("vprintf",session,0,st,wait);
+    ReleaseSRWLockExclusive(&lock);
+    return st;
+}
+VS WINAPI viVScanf(U32 session,const char *format,va_list args) {
+    typedef VS (WINAPI *Fn)(U32,const char *,va_list);
+    Fn f=(Fn)resolve("viVScanf");
+    Entry *e; VS st; double wait;
+    if(!f) return ERR;
+    AcquireSRWLockExclusive(&lock);
+    e=lookup(session);
+    if(!e) { ReleaseSRWLockExclusive(&lock); return f(session,format,args); }
+    wait=pace(e,read_ms);
+    st=f(session,format,args);
+    log_event("vscanf",session,0,st,wait);
+    ReleaseSRWLockExclusive(&lock);
+    return st;
+}
+VS __cdecl viPrintf(U32 session,const char *format,...) {
+    VS st; va_list args;
+    va_start(args,format);
+    st=viVPrintf(session,format,args);
+    va_end(args);
+    return st;
+}
+VS __cdecl viScanf(U32 session,const char *format,...) {
+    VS st; va_list args;
+    va_start(args,format);
+    st=viVScanf(session,format,args);
+    va_end(args);
     return st;
 }
