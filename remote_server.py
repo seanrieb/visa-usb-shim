@@ -6,6 +6,7 @@ import json
 import socketserver
 import time
 import traceback
+import logging
 import usb.core
 import pyvisa
 from pyvisa import errors
@@ -87,7 +88,13 @@ def main():
     parser.add_argument("--port", type=int, default=5026)
     parser.add_argument("--capture", default="remote_capture.jsonl")
     parser.add_argument("--io-timeout", type=int, default=15000)
+    parser.add_argument("--single-message-usbtmc", action="store_true")
     args = parser.parse_args()
+    if args.single_message_usbtmc:
+        from single_message_usbtmc import install
+        logging.basicConfig(level=logging.DEBUG, format="%(asctime)s %(name)s %(message)s")
+        install()
+        print("Single-message USBTMC enabled", flush=True)
     if not 1 <= args.io_timeout <= 15000:
         parser.error("--io-timeout must be 1..15000 ms")
     with socketserver.TCPServer((args.bind, args.port), Handler) as server:
