@@ -11,7 +11,7 @@ EXPORTS
     viRead=_viRead@16 @256
     viWrite=_viWrite@16 @257
     viClear=_viClear@4 @260
-    viPrintf=_viPrintf @269
+    viPrintf @269
     viVPrintf=_viVPrintf@12 @270
-    viScanf=_viScanf @271
+    viScanf @271
     viVScanf=_viVScanf@12 @272
