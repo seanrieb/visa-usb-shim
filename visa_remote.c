@@ -188,6 +188,7 @@ done:ReleaseSRWLockExclusive(&lock);return st;
 VS WINAPI viClear(U32 session) {
     VS st;AcquireSRWLockExclusive(&lock);st=lookup(session)?simple("clear",session):INV;ReleaseSRWLockExclusive(&lock);return st;
 }
+static void diagnostic(const char *op,const char *fmt,U32 attr);
 VS WINAPI viSetAttribute(U32 session,U32 attr,AS value) {
     char q[128],*r;VS st=UNS;Session *s;
     AcquireSRWLockExclusive(&lock);s=lookup(session);
@@ -196,20 +197,64 @@ VS WINAPI viSetAttribute(U32 session,U32 attr,AS value) {
         sprintf_s(q,sizeof(q),"{\"op\":\"timeout\",\"session\":%lu,\"value\":%lu}\n",(unsigned long)session,(unsigned long)value);
         r=rpc(q);st=status(r);free(r);if(st>=0)s->timeout=(U32)value;
     }
+    if(st==UNS)diagnostic("unsupported set attribute",NULL,attr);
     ReleaseSRWLockExclusive(&lock);return st;
 }
 VS WINAPI viGetAttribute(U32 session,U32 attr,void *value) {
     VS st=UNS;Session *s;if(!value)return INV;
     AcquireSRWLockExclusive(&lock);s=lookup(session);
     if(!s)st=INV;else if(attr==0x3fff001a){*(U32*)value=s->timeout;st=0;}
+    if(st==UNS)diagnostic("unsupported get attribute",NULL,attr);
     ReleaseSRWLockExclusive(&lock);return st;
 }
 VS WINAPI viParseRsrc(U32 rm,const char *name,U16 *type,U16 *number_out) {
     if(rm!=1||!name||!type||!number_out||strncmp(name,"USB0::",6))return INV;
     *type=7;*number_out=0;return 0;
 }
-/* Deliberately unsupported until VISA format semantics are implemented. */
-VS WINAPI viVPrintf(U32 session,const char *format,va_list args) {(void)session;(void)format;(void)args;return UNS;}
-VS WINAPI viVScanf(U32 session,const char *format,va_list args) {(void)session;(void)format;(void)args;return UNS;}
-VS __cdecl viPrintf(U32 session,const char *format,...) {(void)session;(void)format;return UNS;}
-VS __cdecl viScanf(U32 session,const char *format,...) {(void)session;(void)format;return UNS;}
+/* Compatibility subset: literal commands, %s substitution, and VISA %t
+   text input. A bare %t has no destination-size argument in the legacy API.
+   Limit its response to 127 bytes; caller must supply sufficient storage. */
+static void diagnostic(const char *op,const char *fmt,U32 attr) {
+    FILE *f=NULL;
+    if(fopen_s(&f,"visa_remote_diagnostics.log","a")||!f)return;
+    fprintf(f,"%llu %s attr=0x%08lX format=%s\n",
+        (unsigned long long)GetTickCount64(),op,(unsigned long)attr,fmt?fmt:"");
+    fclose(f);
+}
+#define FMT_ERR ((VS)0xBFFF003Fu)
+VS WINAPI viVPrintf(U32 session,const char *format,va_list args) {
+    char buf[4096]; const char *p; int n; U32 actual=0; VS st;
+    if(!format)return INV;
+    for(p=format;*p;p++)if(*p=='%'){
+        ++p;
+        if(!*p || (*p!='%' && *p!='s' && *p!='d' && *p!='u' && *p!='x' && *p!='f' && *p!='g')){
+            diagnostic("unsupported printf",format,0);return FMT_ERR;
+        }
+    }
+    n=vsnprintf(buf,sizeof(buf),format,args);
+    if(n<=0 || n>=(int)sizeof(buf))return FMT_ERR;
+    st=viWrite(session,(const unsigned char*)buf,(U32)n,&actual);
+    if(st>=0 && actual!=(U32)n)return ERR;
+    return st;
+}
+VS WINAPI viVScanf(U32 session,const char *format,va_list args) {
+    unsigned char buf[128]; char *dst; U32 actual=0, limit=127; VS st;
+    if(!format)return INV;
+    if(strcmp(format,"%t") && strcmp(format,"%t\n")){
+        diagnostic("unsupported scanf",format,0);return FMT_ERR;
+    }
+    dst=va_arg(args,char*);
+    if(!dst)return INV;
+    st=viRead(session,buf,limit,&actual);
+    if(st<0)return st;
+    if(actual>=limit || memchr(buf,0,actual))return FMT_ERR;
+    memcpy(dst,buf,actual);
+    dst[actual]=0;
+    return st;
+}
+VS __cdecl viPrintf(U32 session,const char *format,...) {
+    VS st;va_list args;va_start(args,format);st=viVPrintf(session,format,args);va_end(args);return st;
+}
+VS __cdecl viScanf(U32 session,const char *format,...) {
+    VS st;va_list args;va_start(args,format);st=viVScanf(session,format,args);va_end(args);return st;
+}
