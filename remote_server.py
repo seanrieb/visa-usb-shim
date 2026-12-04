@@ -5,6 +5,8 @@ import base64
 import json
 import socketserver
 import time
+import traceback
+import usb.core
 import pyvisa
 from pyvisa import errors
 
@@ -30,13 +32,13 @@ class Handler(socketserver.StreamRequestHandler):
                         result = {"resources": list(rm.list_resources("USB?*INSTR"))}
                     elif op == "open":
                         p = rm.open_resource(q["resource"])
-                        p.timeout = 5000
+                        p.timeout = self.server.io_timeout
                         p.read_termination = None
                         p.write_termination = None
                         sid = next_id
                         next_id += 1
                         sessions[sid] = p
-                        result = {"session": sid}
+                        result = {"session": sid, "timeout": p.timeout}
                     elif op == "close":
                         sessions.pop(q["session"]).close()
                         result = {}
@@ -53,7 +55,7 @@ class Handler(socketserver.StreamRequestHandler):
                             result = {"data": base64.b64encode(data).decode(), "actual": len(data), "status": int(status)}
                         elif op == "timeout":
                             p.timeout = int(q["value"])
-                            result = {}
+                            result = {"timeout": p.timeout}
                         elif op == "clear":
                             p.clear()
                             result = {}
@@ -61,9 +63,11 @@ class Handler(socketserver.StreamRequestHandler):
                             raise ValueError("unsupported operation")
                     result.setdefault("status", 0)
                 except errors.VisaIOError as exc:
-                    result = {"status": int(exc.error_code), "error": str(exc)}
+                    result = {"status": int(exc.error_code), "error": str(exc), "traceback": traceback.format_exc()}
+                except usb.core.USBTimeoutError as exc:
+                    result = {"status": -1073807339, "error": str(exc), "traceback": traceback.format_exc()}
                 except Exception as exc:
-                    result = {"status": ERR, "error": str(exc)}
+                    result = {"status": ERR, "error": str(exc), "traceback": traceback.format_exc()}
                 record = {"start_ns": start, "end_ns": time.monotonic_ns(), "request": q, "response": result}
                 with open(self.server.capture, "a", encoding="utf-8") as f:
                     f.write(json.dumps(record, separators=(",", ":")) + "\n")
@@ -82,9 +86,13 @@ def main():
     parser.add_argument("--bind", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=5026)
     parser.add_argument("--capture", default="remote_capture.jsonl")
+    parser.add_argument("--io-timeout", type=int, default=15000)
     args = parser.parse_args()
+    if not 1 <= args.io_timeout <= 15000:
+        parser.error("--io-timeout must be 1..15000 ms")
     with socketserver.TCPServer((args.bind, args.port), Handler) as server:
         server.capture = args.capture
+        server.io_timeout = args.io_timeout
         print(f"Listening on {args.bind}:{args.port}", flush=True)
         server.serve_forever()
 
