@@ -80,35 +80,87 @@ static BOOL target(const char *name) {
     return enabled && name && !_strnicmp(name,"USB",3) &&
       !_strnicmp(name,resource_prefix,strlen(resource_prefix));
 }
+/* Unconditional startup diagnostics, independent of session logging. */
+static void startup_log(const wchar_t *message, const wchar_t *detail, DWORD code) {
+    HMODULE self=NULL;
+    wchar_t path[MAX_PATH], *slash;
+    FILE *f=NULL;
+    DWORD n;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+          GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+          (LPCWSTR)(const void *)&lock,&self)) return;
+    n=GetModuleFileNameW(self,path,MAX_PATH);
+    if (!n || n>=MAX_PATH) return;
+    slash=wcsrchr(path,L'\\');
+    if (!slash) return;
+    slash[1]=0;
+    if (wcslen(path)+24>=MAX_PATH) return;
+    wcscat_s(path,MAX_PATH,L"visa_startup.log");
+    if (_wfopen_s(&f,path,L"a") || !f) return;
+    fwprintf(f,L"%llu pid=%lu tid=%lu %u-bit %ls %ls code=0x%08lX (%lu)\n",
+        (unsigned long long)GetTickCount64(),GetCurrentProcessId(),
+        GetCurrentThreadId(),(unsigned)(sizeof(void*)*8),
+        message,detail ? detail : L"",code,code);
+    fclose(f);
+}
 static BOOL CALLBACK init(PINIT_ONCE o, PVOID p, PVOID *c) {
     wchar_t path[MAX_PATH]; UINT n;
     (void)o; (void)p; (void)c;
+    startup_log(L"init begin",NULL,0);
     #ifdef _WIN64
     n=GetSystemDirectoryW(path, MAX_PATH);
 #else
     n=GetSystemWow64DirectoryW(path, MAX_PATH);
 #endif
-    if (!n || n >= MAX_PATH-12) return FALSE;
+    if (!n || n >= MAX_PATH-12) { startup_log(L"system directory failed",NULL,GetLastError()); return FALSE; }
     #ifdef _WIN64
     wcscat_s(path, MAX_PATH, L"\\visa64.dll");
 #else
     wcscat_s(path, MAX_PATH, L"\\visa32.dll");
 #endif
+    startup_log(L"loading",path,0);
     real=LoadLibraryExW(path,NULL,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
-    if (!real) return FALSE;
+    if (!real) { DWORD err=GetLastError(); startup_log(L"LoadLibraryExW failed",path,err); return FALSE; }
+    startup_log(L"LoadLibraryExW succeeded",path,0);
     config();
     OutputDebugStringW(L"VISA proxy: loaded system VISA router\n");
     return TRUE;
 }
 static FARPROC resolve(const char *name) {
     if (!InitOnceExecuteOnce(&once,init,NULL,NULL)) return NULL;
-    return GetProcAddress(real,name);
+    {
+        FARPROC proc=GetProcAddress(real,name);
+        DWORD err=proc ? 0 : GetLastError();
+        wchar_t wide[128];
+        if (!MultiByteToWideChar(CP_ACP,0,name,-1,wide,128)) wide[0]=0;
+        startup_log(proc ? L"resolved" : L"GetProcAddress failed",wide,err);
+        return proc;
+    }
 }
 #define WRAP(name, args, call) \
 VS WINAPI name args { typedef VS (WINAPI *Fn) args; \
     Fn f=(Fn)resolve(#name); if (!f) return ERR; return f call; }
-WRAP(viOpenDefaultRM,(U32 *rm),(rm))
-WRAP(viFindRsrc,(U32 rm,const char *expr,U32 *list,U32 *count,char *desc),(rm,expr,list,count,desc))
+VS WINAPI viOpenDefaultRM(U32 *rm) {
+    typedef VS (WINAPI *Fn)(U32 *);
+    Fn f; VS st;
+    startup_log(L"viOpenDefaultRM entered",NULL,0);
+    f=(Fn)resolve("viOpenDefaultRM");
+    if (!f) return ERR;
+    st=f(rm);
+    startup_log(L"viOpenDefaultRM returned",NULL,(DWORD)st);
+    return st;
+}
+VS WINAPI viFindRsrc(U32 rm,const char *expr,U32 *list,U32 *count,char *desc) {
+    typedef VS (WINAPI *Fn)(U32,const char *,U32 *,U32 *,char *);
+    Fn f=(Fn)resolve("viFindRsrc"); VS st; wchar_t detail[256];
+    if (!f) return ERR;
+    if (!expr || !MultiByteToWideChar(CP_ACP,0,expr,-1,detail,256)) detail[0]=0;
+    startup_log(L"viFindRsrc entered",detail,0);
+    st=f(rm,expr,list,count,desc);
+    startup_log(L"viFindRsrc returned",NULL,(DWORD)st);
+    if (st>=0 && count) startup_log(L"viFindRsrc resource count",NULL,*count);
+    return st;
+}
 WRAP(viFindNext,(U32 list,char *desc),(list,desc))
 WRAP(viGetAttribute,(U32 session,U32 attr,void *value),(session,attr,value))
 WRAP(viSetAttribute,(U32 session,U32 attr,AS value),(session,attr,value))
