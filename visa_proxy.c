@@ -14,9 +14,6 @@ typedef uintptr_t AS;
 #define ERR ((VS)0xBFFF0000u)
 static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
 static HMODULE real;
-#ifndef _WIN64
-static HMODULE vendor;
-#endif
 static SRWLOCK lock = SRWLOCK_INIT;
 static LARGE_INTEGER freq;
 static DWORD read_ms = 150, write_ms = 0, logging = 1, enabled = 1;
@@ -106,81 +103,77 @@ static void startup_log(const wchar_t *message, const wchar_t *detail, DWORD cod
         message,detail ? detail : L"",code,code);
     fclose(f);
 }
+#ifndef _WIN64
+/* Keep the registered directories available for vendor delayed loads.
+   Do not register 64-bit dependency folders in the x86 process. */
+static void add_x86_directory(const wchar_t *path) {
+    DWORD attrs=GetFileAttributesW(path);
+    DLL_DIRECTORY_COOKIE cookie;
+    if (attrs==INVALID_FILE_ATTRIBUTES || !(attrs&FILE_ATTRIBUTE_DIRECTORY)) {
+        startup_log(L"dependency directory unavailable",path,attrs==INVALID_FILE_ATTRIBUTES?GetLastError():ERROR_DIRECTORY);
+        return;
+    }
+    cookie=AddDllDirectory(path);
+    if (!cookie) {
+        DWORD err=GetLastError();
+        startup_log(L"AddDllDirectory failed",path,err);
+    } else startup_log(L"dependency directory registered",path,0);
+}
+#endif
 static BOOL CALLBACK init(PINIT_ONCE o, PVOID p, PVOID *c) {
     wchar_t path[MAX_PATH]; UINT n;
     (void)o; (void)p; (void)c;
     startup_log(L"init begin",NULL,0);
-    #ifdef _WIN64
-    n=GetSystemDirectoryW(path, MAX_PATH);
+#ifdef _WIN64
+    n=GetSystemDirectoryW(path,MAX_PATH);
+    if (!n || n>=MAX_PATH-16) { startup_log(L"system directory failed",NULL,GetLastError()); return FALSE; }
+    wcscat_s(path,MAX_PATH,L"\\visa64.dll");
 #else
-    n=GetSystemWow64DirectoryW(path, MAX_PATH);
+    {
+        wchar_t root[MAX_PATH], dir[MAX_PATH];
+        DWORD len=GetEnvironmentVariableW(L"ProgramFiles(x86)",root,MAX_PATH);
+        if (!len || len>=MAX_PATH) {
+            startup_log(L"ProgramFiles(x86) unavailable",NULL,GetLastError());
+            return FALSE;
+        }
+        if (!SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS)) {
+            DWORD err=GetLastError();
+            startup_log(L"SetDefaultDllDirectories failed",NULL,err);
+            return FALSE;
+        }
+        if (swprintf_s(dir,MAX_PATH,L"%ls\\Keysight\\IO Libraries Suite\\bin",root)>0)
+            add_x86_directory(dir);
+        if (swprintf_s(dir,MAX_PATH,L"%ls\\Keysight\\IO Libraries Suite",root)>0)
+            add_x86_directory(dir);
+        if (swprintf_s(dir,MAX_PATH,L"%ls\\IVI Foundation\\VISA\\WinNT\\ktvisa\\ktbin",root)>0)
+            add_x86_directory(dir);
+        if (swprintf_s(dir,MAX_PATH,L"%ls\\IVI Foundation\\VISA\\WinNT\\agvisa\\agbin",root)>0)
+            add_x86_directory(dir);
+    }
+    n=GetSystemWow64DirectoryW(path,MAX_PATH);
+    if (!n || n>=MAX_PATH-16) { startup_log(L"system directory failed",NULL,GetLastError()); return FALSE; }
+    wcscat_s(path,MAX_PATH,L"\\ktvisa32.dll");
 #endif
-    if (!n || n >= MAX_PATH-12) { startup_log(L"system directory failed",NULL,GetLastError()); return FALSE; }
-    #ifdef _WIN64
-    wcscat_s(path, MAX_PATH, L"\\visa64.dll");
-#else
-    wcscat_s(path, MAX_PATH, L"\\visa32.dll");
-#endif
-    startup_log(L"loading",path,0);
+    startup_log(L"loading backend",path,0);
     real=LoadLibraryExW(path,NULL,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
     if (!real) { DWORD err=GetLastError(); startup_log(L"LoadLibraryExW failed",path,err); return FALSE; }
-    startup_log(L"LoadLibraryExW succeeded",path,0);
     {
         wchar_t loaded[MAX_PATH];
         if (GetModuleFileNameW(real,loaded,MAX_PATH))
-            startup_log(L"actual router module",loaded,0);
+            startup_log(L"actual backend module",loaded,0);
     }
-#ifndef _WIN64
-    n=GetSystemWow64DirectoryW(path,MAX_PATH);
-    if (n && n<MAX_PATH-16) {
-        wcscat_s(path,MAX_PATH,L"\\ktvisa32.dll");
-        vendor=LoadLibraryExW(path,NULL,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
-        if (!vendor) { DWORD err=GetLastError(); startup_log(L"vendor load failed",path,err); }
-        else {
-            wchar_t loaded[MAX_PATH];
-            if (GetModuleFileNameW(vendor,loaded,MAX_PATH))
-                startup_log(L"actual vendor module",loaded,0);
-        }
-    }
-#endif
     config();
-    OutputDebugStringW(L"VISA proxy: loaded system VISA router\n");
+    startup_log(L"backend initialized",NULL,0);
     return TRUE;
 }
 static FARPROC resolve(const char *name) {
+    FARPROC proc; DWORD err; wchar_t wide[128];
     if (!InitOnceExecuteOnce(&once,init,NULL,NULL)) return NULL;
-    {
-        FARPROC proc=GetProcAddress(real,name);
-        DWORD err=proc ? 0 : GetLastError();
-        wchar_t wide[128];
-        if (!MultiByteToWideChar(CP_ACP,0,name,-1,wide,128)) wide[0]=0;
-        startup_log(proc ? L"resolved" : L"GetProcAddress failed",wide,err);
-#ifndef _WIN64
-        if (!proc) {
-            static const struct { const char *name; WORD ordinal; } ords[] = {
-                {"viFindRsrc",129},{"viFindNext",130},{"viOpen",131},{"viClose",132},
-                {"viGetAttribute",133},{"viSetAttribute",134},{"viOpenDefaultRM",141},
-                {"viParseRsrc",146},{"viRead",256},{"viWrite",257},{"viClear",260},
-                {"viVPrintf",270},{"viVScanf",272}
-            };
-            unsigned i;
-            for (i=0;i<sizeof(ords)/sizeof(ords[0]);i++) {
-                if (!strcmp(name,ords[i].name)) {
-                    proc=GetProcAddress(real,MAKEINTRESOURCEA(ords[i].ordinal));
-                    err=proc ? 0 : GetLastError();
-                    startup_log(proc ? L"router ordinal resolved" : L"router ordinal failed",wide,err);
-                    break;
-                }
-            }
-            if (vendor) {
-                FARPROC probe=GetProcAddress(vendor,name);
-                err=probe ? 0 : GetLastError();
-                startup_log(probe ? L"vendor name resolved" : L"vendor name failed",wide,err);
-            }
-        }
-#endif
-        return proc;
-    }
+    proc=GetProcAddress(real,name);
+    err=proc ? 0 : GetLastError();
+    if (!MultiByteToWideChar(CP_ACP,0,name,-1,wide,128)) wide[0]=0;
+    startup_log(proc ? L"resolved" : L"GetProcAddress failed",wide,err);
+    return proc;
 }
 #define WRAP(name, args, call) \
 VS WINAPI name args { typedef VS (WINAPI *Fn) args; \
